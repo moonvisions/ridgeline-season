@@ -60,7 +60,7 @@ function corsFor(req) {
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
 const DATA_FILE = path.join(__dirname, 'data.json');
 const DATABASE_URL = process.env.DATABASE_URL || '';   // set by DigitalOcean when a database is attached
-const BUILD = 'arena-v23';                              // shown by /api/status so you can see what is live
+const BUILD = 'arena-v27';                              // shown by /api/status so you can see what is live
 // ---- payments (all optional; set only what you use) ----
 const STRIPE_KEY = process.env.STRIPE_SECRET_KEY || '';
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || '';
@@ -72,6 +72,37 @@ const PRICE_CENTS = parseInt(process.env.PRICE_CENTS || '499', 10);
 const CURRENCY = (process.env.CURRENCY || 'usd').toLowerCase();
 // Oldest app build that still speaks this server's language. Raise it only
 // when an update changes the protocol; older apps then ask the player to update.
+// ---------------------------------------------------------------- Google and Facebook sign-in
+// Off until the matching keys are set in the environment. All that is kept is a scrambled
+// form of the id the provider gives us: no email address, no name, no friends, no token.
+const OAUTH_BASE = (process.env.OAUTH_BASE || 'https://www.ridgelineseason.com').replace(/\/+$/, '');
+const OA_TEST = process.env.OAUTH_TEST_HOST || '';                 // automated tests only
+const OAUTH = {
+  google: { id: process.env.GOOGLE_CLIENT_ID || '', secret: process.env.GOOGLE_CLIENT_SECRET || '', scope: 'openid',
+    auth: OA_TEST ? OA_TEST + '/g/auth' : 'https://accounts.google.com/o/oauth2/v2/auth', token: OA_TEST ? OA_TEST + '/g/token' : 'https://oauth2.googleapis.com/token' },
+  facebook: { id: process.env.FACEBOOK_APP_ID || '', secret: process.env.FACEBOOK_APP_SECRET || '', scope: 'public_profile',
+    auth: OA_TEST ? OA_TEST + '/f/auth' : 'https://www.facebook.com/dialog/oauth', token: OA_TEST ? OA_TEST + '/f/token' : 'https://graph.facebook.com/oauth/access_token', me: OA_TEST ? OA_TEST + '/f/me' : 'https://graph.facebook.com/me' },
+};
+const oaOn = k => !!(OAUTH[k] && OAUTH[k].id && OAUTH[k].secret);
+const oaStates = new Map(), oaCodes = new Map();                   // both live for ten minutes, in memory only
+setInterval(() => { const n = Date.now(); for (const m of [oaStates, oaCodes]) for (const [k, v] of m) if (n - v.at > 600e3) m.delete(k); }, 60e3);
+const sha = s => crypto.createHash('sha256').update(String(s)).digest('base64url');
+const waysIn = u => ({ password: !u.noPw, google: !!u.google, facebook: !!u.facebook });
+const callbackFor = k => OAUTH_BASE + '/api/auth/callback/' + k;
+async function oauthIdentity(k, code) {                            // swaps the provider's one-time code for "who is this"
+  const c = OAUTH[k], form = new URLSearchParams({ client_id: c.id, client_secret: c.secret, code, redirect_uri: callbackFor(k), grant_type: 'authorization_code' });
+  const r = await fetch(c.token, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: form, signal: AbortSignal.timeout(10000) });
+  const j = await r.json(); if (!r.ok) throw new Error('token ' + r.status);
+  if (k === 'google') {
+    // This came straight from Google over https in answer to our secret, so its contents can be trusted; still check it is meant for us.
+    const p = JSON.parse(Buffer.from(String(j.id_token || '').split('.')[1] || '', 'base64url').toString() || '{}');
+    if (p.aud !== c.id || !p.sub || (p.exp && p.exp * 1000 < Date.now())) throw new Error('bad id token');
+    return sha('google:' + p.sub);
+  }
+  const proof = crypto.createHmac('sha256', c.secret).update(String(j.access_token)).digest('hex');
+  const m = await (await fetch(c.me + '?fields=id&appsecret_proof=' + proof, { headers: { Authorization: 'Bearer ' + j.access_token }, signal: AbortSignal.timeout(10000) })).json();
+  if (!m.id) throw new Error('no id'); return sha('facebook:' + m.id);
+}
 const MIN_APP_VERSION = process.env.MIN_APP_VERSION || '1.0.0';
 const PENDING = new Map();   // paypal order id -> account name
 const TICK_MS = 66;                                // 15 Hz
@@ -351,6 +382,7 @@ function userFromToken(tok) {
   const k = tkey(tok), t = DB.tokens[k];
   if (!t) return null;
   if (Date.now() - t.at > 30 * 86400e3) { delete DB.tokens[k]; return null; }
+  if (Date.now() - t.at > 86400e3) { t.at = Date.now(); persist(); }      // playing keeps you signed in: only 30 days away signs you out
   return DB.users[t.name.toLowerCase()] || null;
 }
 function grantPremium(name, how) {
@@ -630,11 +662,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/' || url.pathname === '/api/status') {
       if (url.searchParams.get('sid')) presenceTouch(url.searchParams.get('sid'), url.searchParams.get('where'));
       const lc = liveCounts();
-      return json(res, 200, { ok: true, live: lc, build: BUILD, minApp: MIN_APP_VERSION,
+      return json(res, 200, { ok: true, live: lc, build: BUILD, minApp: MIN_APP_VERSION, signin: { google: oaOn('google'), facebook: oaOn('facebook') },
         storage: dbReady ? 'postgres' : DATABASE_URL ? 'database-unreachable' : 'ephemeral-file',
         ...(dbDown ? { problem: dbDown } : {}), players: [...rooms.values()].reduce((a, r) => a + realCount(r), 0), rooms: rooms.size, accounts: Object.keys(DB.users).length, payments: !!(STRIPE_KEY && STRIPE_WEBHOOK_SECRET) || !!(PAYPAL_ID && PAYPAL_SECRET) });
     }
-    const ACCOUNT_ROUTES = ['/api/register', '/api/login', '/api/recover', '/api/me', '/api/my-data', '/api/delete-account', '/api/cloud', '/api/challenge', '/api/checkout'];
+    const ACCOUNT_ROUTES = ['/api/register', '/api/login', '/api/recover', '/api/auth/begin', '/api/auth/finish', '/api/me', '/api/my-data', '/api/delete-account', '/api/cloud', '/api/challenge', '/api/checkout'];
     if (DATABASE_URL && !dbReady && ACCOUNT_ROUTES.includes(url.pathname))
       return json(res, 503, { error: 'Accounts are offline for a moment — you can still play as a guest. Try signing in again in a minute.' });
     if (url.pathname === '/api/register' && req.method === 'POST') {
@@ -665,6 +697,45 @@ const server = http.createServer(async (req, res) => {
       u.lastSeen = Date.now(); persist();
       return json(res, 200, { token: issueToken(u.name), user: publicStats(u), cloud: u.cloud });
     }
+    if (url.pathname === '/api/auth/begin' && req.method === 'POST') {
+      if (limited('oa:' + ip, 30, 900e3)) return json(res, 429, { error: 'Too many attempts. Wait 15 minutes.' });
+      const b = await readBody(req), k = String(b.provider || '');
+      if (!oaOn(k)) return json(res, 400, { error: 'That sign-in is not switched on yet' });
+      if (!/^[A-Za-z0-9_-]{43}$/.test(String(b.challenge || ''))) return json(res, 400, { error: 'Try that again' });
+      const me = userFromToken((req.headers.authorization || '').replace(/^Bearer /, ''));
+      const back = /^https:\/\/(www\.)?ridgelineseason\.com$/.test(String(b.back || '')) || (OA_TEST && b.back) ? String(b.back) : OAUTH_BASE;
+      const state = crypto.randomBytes(24).toString('base64url');
+      oaStates.set(state, { k, challenge: b.challenge, app: !!b.app, back, link: b.link && me ? me.name.toLowerCase() : '', at: Date.now() });
+      const q = new URLSearchParams({ client_id: OAUTH[k].id, redirect_uri: callbackFor(k), response_type: 'code', scope: OAUTH[k].scope, state }); if (k === 'google') q.set('prompt', 'select_account');
+      return json(res, 200, { url: OAUTH[k].auth + '?' + q });
+    }
+    if (url.pathname.startsWith('/api/auth/callback/')) {
+      const k = url.pathname.split('/')[4], st = oaStates.get(url.searchParams.get('state') || ''); oaStates.delete(url.searchParams.get('state') || '');
+      const go = q => { const to = (st && st.app ? 'ridgeline://signin' : (st ? st.back : OAUTH_BASE) + '/') + '?' + q; res.writeHead(302, { Location: to, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }); res.end(); };
+      if (!st || st.k !== k || !oaOn(k)) return go('signin_error=expired');
+      if (!url.searchParams.get('code')) return go('signin_error=cancelled');
+      let who; try { who = await oauthIdentity(k, url.searchParams.get('code')); } catch (e) { console.warn('[auth]', k, e.message); return go('signin_error=failed'); }
+      const c = crypto.randomBytes(24).toString('base64url'); oaCodes.set(c, { k, who, challenge: st.challenge, link: st.link, at: Date.now() });
+      return go('signin=' + c);
+    }
+    if (url.pathname === '/api/auth/finish' && req.method === 'POST') {
+      if (limited('oaf:' + ip, 40, 900e3)) return json(res, 429, { error: 'Too many attempts. Wait 15 minutes.' });
+      const b = await readBody(req), c = oaCodes.get(String(b.c || ''));
+      // Only the browser that started this knows the verifier, so a stolen link is worthless.
+      if (!c || Date.now() - c.at > 600e3 || sha(String(b.verifier || '')) !== c.challenge) return json(res, 400, { error: 'That sign-in ran out of time — try again' });
+      const done = (u, extra) => { oaCodes.delete(String(b.c)); u.lastSeen = Date.now(); persist(); return json(res, 200, { token: issueToken(u.name), user: { ...publicStats(u), ways: waysIn(u) }, cloud: u.cloud, ...extra }); };
+      const known = Object.values(DB.users).find(u => u[c.k] === c.who);
+      if (c.link) { const u = DB.users[c.link]; if (!u) return json(res, 401, { error: 'Not signed in' });
+        if (known && known !== u) { oaCodes.delete(String(b.c)); return json(res, 409, { error: 'That ' + (c.k === 'google' ? 'Google' : 'Facebook') + ' account already belongs to another hunter' }); }
+        u[c.k] = c.who; console.log('[account] ' + u.name + ' connected ' + c.k); return done(u, { linked: c.k }); }
+      if (known) return done(known);
+      const name = String(b.name || '').trim(); if (!name) return json(res, 200, { needName: true });
+      if (!NAME_RE.test(name)) return json(res, 400, { error: 'Name must be 3–14 letters, numbers or _' });
+      const np = nameProblem(name); if (np) return json(res, 400, { error: np });
+      if (DB.users[name.toLowerCase()]) return json(res, 409, { error: 'That name is taken' });
+      const u = newUser(name, crypto.randomBytes(32).toString('hex')); delete u.recovery; u.noPw = true; u[c.k] = c.who; DB.users[name.toLowerCase()] = u;
+      console.log('[account] registered ' + name + ' with ' + c.k); return done(u, { fresh: true });
+    }
     if (url.pathname === '/api/recover' && req.method === 'POST') {
       if (limited('rec:' + ip, 10, 3600e3)) return json(res, 429, { error: 'Too many attempts. Try later.' });
       const b = await readBody(req);
@@ -678,7 +749,7 @@ const server = http.createServer(async (req, res) => {
       try { ok = crypto.timingSafeEqual(Buffer.from(test.hash, 'hex'), Buffer.from(u.recHash, 'hex')); } catch (e) { ok = false; }
       if (!ok) return json(res, 401, { error: 'Wrong name or recovery code' });
       const fresh = hashPassword(pw);
-      u.salt = fresh.salt; u.hash = fresh.hash;
+      u.salt = fresh.salt; u.hash = fresh.hash; delete u.noPw;
       const next = makeRecoveryCode(), nh = hashPassword(next);
       u.recSalt = nh.salt; u.recHash = nh.hash;              // old code is spent
       for (const [tok, t] of Object.entries(DB.tokens)) if (t.name === u.name) delete DB.tokens[tok];
@@ -689,7 +760,7 @@ const server = http.createServer(async (req, res) => {
     const token = (req.headers.authorization || '').replace(/^Bearer /, '');
     if (url.pathname === '/api/me') {
       const u = userFromToken(token); if (!u) return json(res, 401, { error: 'Not signed in' });
-      return json(res, 200, { user: publicStats(u), cloud: u.cloud });
+      return json(res, 200, { user: { ...publicStats(u), ways: waysIn(u) }, cloud: u.cloud });
     }
     if (url.pathname === '/api/my-data') {
       const u = userFromToken(token); if (!u) return json(res, 401, { error: 'Not signed in' });
@@ -699,7 +770,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/delete-account' && req.method === 'POST') {
       const u = userFromToken(token); if (!u) return json(res, 401, { error: 'Not signed in' });
       const b = await readBody(req);
-      if (!verifyPassword(String(b.password || ''), u)) return json(res, 401, { error: 'Password does not match' });
+      if (u.noPw ? String(b.confirm || '').trim().toLowerCase() !== u.name.toLowerCase() : !verifyPassword(String(b.password || ''), u)) return json(res, 401, { error: u.noPw ? 'The name does not match' : 'Password does not match' });
       const key = u.name.toLowerCase();
       delete DB.users[key];
       for (const [tok, t] of Object.entries(DB.tokens)) if (t.name === u.name) delete DB.tokens[tok];
@@ -992,6 +1063,73 @@ function updateAnimal(room, a, dt) {
 function spook(room, x, z, radius) { const r = room.mode === 'defense' ? radius : radius * .55;
   for (const a of room.animals) { if (a.state === 'dead' || a.pred) continue; if (Math.hypot(a.x - x, a.z - z) < r) { a.state = 'flee'; a.t = rnd(room.mode === 'defense' ? 4 : 2, room.mode === 'defense' ? 7 : 4); } } }
 
+// ===== SHARED: anatomy + ballistics. The SAME text sits in index.html and server/server.js — change both together. =====
+// Every animal is a set of real parts measured from its 3D model, in metres: z runs nose-ward from the
+// middle of the back, y is height above the ground, x is to the side. A shot is a line through that body;
+// what matters is which organs the line passes through, from whatever side it came in.
+const ANAT = {
+  //      hips            belly           chest           neck base       head            nose            chest y0,y1  halfW  shoulder z, body length
+  deer:  { t: [[.76, -.55, .19], [.77, -.12, .18], [.79, .28, .215]], n: [.90, .44, .13], h: [1.31, .82, .085], m: [1.20, 1.05, .045], c: [.56, 1.00], w: .17, s: .36, L: .93, fl: .35, hl: -.53, lr: .05 },
+  elk:   { t: [[1.10, -.80, .33], [1.14, -.15, .28], [1.16, .45, .32]], n: [1.33, .68, .20], h: [1.86, 1.13, .13], m: [1.70, 1.52, .07], c: [.83, 1.48], w: .26, s: .55, L: 1.42, fl: .55, hl: -.82, lr: .075 },
+  moose: { t: [[1.34, -.92, .37], [1.44, -.18, .33], [1.47, .50, .42]], n: [1.62, .80, .26], h: [1.90, 1.34, .15], m: [1.62, 1.96, .10], c: [1.05, 1.88], w: .30, s: .61, L: 1.66, fl: .60, hl: -.95, lr: .085 },
+  boar:  { t: [[.55, -.48, .21], [.62, -.08, .26], [.62, .26, .29]], n: [.61, .46, .21], h: [.57, .70, .13], m: [.44, 1.02, .055], c: [.32, .90], w: .19, s: .35, L: .88, fl: .34, hl: -.44, lr: .05 },
+  sheep: { t: [[.70, -.50, .23], [.76, -.10, .21], [.75, .24, .26]], n: [.87, .40, .15], h: [1.13, .64, .10], m: [1.02, .87, .05], c: [.49, 1.01], w: .19, s: .33, L: .84, fl: .34, hl: -.48, lr: .05 },
+  bear:  { t: [[.74, -.58, .31], [.75, -.08, .32], [.78, .34, .35]], n: [.85, .54, .25], h: [.98, .90, .17], m: [.88, 1.25, .08], c: [.44, 1.12], w: .32, s: .45, L: 1.08, fl: .45, hl: -.58, lr: .09 },
+  lion:  { t: [[.60, -.50, .20], [.64, -.08, .16], [.60, .32, .21]], n: [.70, .46, .13], h: [.79, .78, .11], m: [.75, .99, .06], c: [.36, .80], w: .16, s: .38, L: .92, fl: .37, hl: -.52, lr: .06 },
+};
+const BAL = { v0: 820, k: .00095, g: 9.81, zero: 100 };
+const rifleTime = d => (Math.exp(BAL.k * d) - 1) / (BAL.k * BAL.v0);
+const rifleDrop = d => { const t = rifleTime(d); return .5 * BAL.g * t * t; };
+const RIFLE_ZERO = rifleDrop(BAL.zero) / BAL.zero;            // the scope is set so the bullet and the crosshair meet at 100 m
+// How far the line o + t*d passes from the segment a-b (2D arrays are [x,y,z]); returns [distance, t]
+function lineSeg(ox, oy, oz, dx, dy, dz, ay, az, by, bz) {
+  const uy = by - ay, uz = bz - az, wx = ox, wy = oy - ay, wz = oz - az;
+  const a = dx * dx + dy * dy + dz * dz, b = dy * uy + dz * uz, c = uy * uy + uz * uz, d = dx * wx + dy * wy + dz * wz, e = uy * wy + uz * wz, D = a * c - b * b;
+  let s = D > 1e-9 ? (a * e - b * d) / D : 0; s = s < 0 ? 0 : s > 1 ? 1 : s;
+  const t = (s * b - d) / a, px = wx + dx * t, py = wy + dy * t - uy * s, pz = wz + dz * t - uz * s;
+  return [Math.sqrt(px * px + py * py + pz * pz), t];
+}
+// o: where the shot is now, d: unit direction, both relative to the animal's feet in world axes.
+// h: which way it faces. down 0..1: head lowered to feed. lie 0..1: bedded. pad: forgiveness in metres.
+// Returns { zone:'vital'|'head'|'body'|'leg', org, t, y, z } or null.
+function hitAnatomy(sp, h, o, d, down, lie, pad, pen) {
+  const A = ANAT[sp]; if (!A) return null; pad = pad || 0; pen = pen || 9;
+  const sh = Math.sin(h), ch = Math.cos(h), sc = 1 / 1;
+  const oz = o[0] * sh + o[2] * ch, ox = o[0] * ch - o[2] * sh, dz = d[0] * sh + d[2] * ch, dx = d[0] * ch - d[2] * sh;
+  const c0 = A.c[0], cH = A.c[1] - A.c[0], oy = o[1] * sc + (lie || 0) * (c0 - .06), dy = d[1];
+  let t = 1e9, zone = null, org = null;
+  const take = (r, seg, z, g) => { if (seg[0] < r) { const e = seg[1] - Math.sqrt(r * r - seg[0] * seg[0]); if (e < t) { t = e; zone = z; org = g; } } };
+  // torso: rounder up and down than it is side to side, so squeeze the sideways axis to make it round
+  const q = A.t[2][2] / A.w;
+  for (let i = 0; i < 2; i++) { const a = A.t[i], b = A.t[i + 1]; take(Math.max(a[2], b[2]) * .96 + pad, lineSeg(ox * q, oy, oz, dx * q, dy, dz, a[0], a[1], b[0], b[1]), 'body', i ? 'body' : 'rump'); }
+  // neck and head swing down together when it feeds
+  const dn = (down || 0) * 1.25, cs = Math.cos(dn), sn = Math.sin(dn), ny = A.n[0], nz = A.n[1];
+  const sw = p => { const y = p[0] - ny, z = p[1] - nz; return [ny + y * cs - z * sn, nz + z * cs + y * sn]; };
+  const hd = sw(A.h), mz = sw(A.m), ne = sw([ny + (A.h[0] - ny) * .8, nz + (A.h[1] - nz) * .8]);
+  take(A.n[2] * .8 + pad, lineSeg(ox, oy, oz, dx, dy, dz, ny, nz, ne[0], ne[1]), 'body', 'neck');
+  take((A.h[2] + A.m[2]) / 2 + pad * .8, lineSeg(ox, oy, oz, dx, dy, dz, hd[0], hd[1], mz[0], mz[1]), 'head', 'head');
+  take(A.h[2] + pad * .8, lineSeg(ox, oy, oz, dx, dy, dz, hd[0], hd[1], hd[0], hd[1] + .001), 'head', 'head');
+  if (!(lie > .5)) for (const s of [-1, 1]) for (const lz of [A.fl, A.hl]) take(A.lr + pad * .5, lineSeg(ox - s * A.w * .5, oy, oz, dx, dy, dz, c0 + .06, lz, .02, lz), 'leg', 'leg');
+  if (!zone) return null;
+  const R = (g, z) => ({ zone: z, org: g, t, y: oy + dy * t, z: oz + dz * t });
+  if (zone === 'leg') return R('leg', 'leg');
+  if (zone === 'head') return R('brain', 'head');
+  if (org === 'neck' && lineSeg(ox, oy, oz, dx, dy, dz, ny, nz, ne[0], ne[1])[0] < A.n[2] * .3 + pad * .4) return R('neck', 'head');
+  // inside the body: does the line go on to pass through something that matters?
+  const through = (y, z, rx, ry, rz) => { const p = pad * .6; rx += p; ry += p; rz += p;
+    const a = (dx / rx) ** 2 + (dy / ry) ** 2 + (dz / rz) ** 2, b = ox * dx / rx / rx + (oy - y) * dy / ry / ry + (oz - z) * dz / rz / rz, c = (ox / rx) ** 2 + ((oy - y) / ry) ** 2 + ((oz - z) / rz) ** 2 - 1, D = b * b - a * c;
+    return D > 0 && (-b - Math.sqrt(D)) / a < t + pen; };
+  const zs = A.s, L = A.L;
+  if (through(c0 + cH * .30, zs - L * .05, A.w * .42, cH * .17, L * .085)) return R('heart', 'vital');
+  if (through(c0 + cH * .52, zs - L * .15, A.w * .82, cH * .32, L * .19)) return R('lung', 'vital');
+  if (lineSeg(ox, oy, oz, dx, dy, dz, A.c[1] - cH * .15, A.hl + .1, A.c[1] - cH * .13, zs + .08)[0] < cH * .06 + pad * .3) return R('spine', 'vital');
+  if (through(c0 + cH * .48, zs - L * .40, A.w * .8, cH * .30, L * .075)) return R('liver', 'body');
+  if (org === 'neck') return R('neck', 'body');
+  const z = oz + dz * t;
+  return R(z > zs - .02 ? 'shoulder' : z < A.hl + L * .22 ? 'rump' : 'gut', 'body');
+}
+// ===== END SHARED =====
+
 // The hit test. Everything a client can influence is checked here.
 function resolveShotGeneric(room, p, m) { return resolveShot(room, p, m, { paced: true }); }
 // How much a shot takes out of a bear or a cat. The head is the best shot
@@ -1048,37 +1186,27 @@ function resolveShot(room, p, m, opts) {
     for (const sp of spots) {
       const dx = sp.x - p.x, dz = sp.z - p.z, dist = Math.hypot(dx, dz);
       if (dist < .25 || dist > 230) continue;
-      const dyaw = wrap(Math.atan2(dx, dz) - yaw);
-      const halfWide = Math.atan2(s.rx * s.k * 1.6, Math.max(1, dist));   // how wide it looks from here
-      if (Math.abs(dyaw) > Math.max(.35, halfWide)) continue;
-      const lateral = Math.abs(dist * Math.tan(dyaw));
-      let h = eye + dist * Math.tan(pitch);
-      if (weapon === 'bow') { const v = m.bowSpeed ? Math.min(80, +m.bowSpeed) : 58; const tf = dist / v; h -= 4.9 * tf * tf; }
-      const cy = s.bodyY * s.k, vert = Math.abs(h - cy), w = s.rx * s.k, t = s.ry * s.k;
-      const top = cy + t + .55 * s.k;                   // top of the head / hump
-      let zone = null;
-      if (dist <= 50) {
-        // Inside 50 m, a crosshair on the animal is a hit. Full stop. Which
-        // part it hit depends on where on the animal the crosshair sat.
-        if (lateral < w * 1.25 && h > 0 && h < top + .15) {
-          if (h > cy + t * .75) zone = 'head';
-          else if (lateral < w * .5 && vert < t * .7) zone = 'vital';
-          else if (h < cy - t) zone = 'leg';
-          else zone = 'body';
-        }
-      } else {
-        if (lateral < w * .45 && vert < t * .65) zone = 'vital';
-        else if (lateral < w * .6 && h > cy + t * .75 && h < top) zone = 'head';
-        else if (lateral < w && vert < t * 1.35) zone = 'body';
-        else if (lateral < w && h < cy - t && h > 0) zone = 'leg';
-      }
-      if (zone) { const c = { a, zone, dist };
+      if (dist > 9 && Math.abs(wrap(Math.atan2(dx, dz) - yaw)) > .5) continue;
+      // The shot as a line through the animal's real anatomy, the same table the
+      // game itself uses. What it passes through is what it hit. A little
+      // forgiveness makes up for the picture on the other end being a few frames
+      // old: about a hand's width up close, a touch more at range.
+      const bow = weapon === 'bow', v = bow ? (m.bowSpeed ? Math.min(80, Math.max(40, +m.bowSpeed) || 58) : 58) : 0;
+      const drop = bow ? 4.905 * (dist / v) ** 2 + .06 : rifleDrop(dist) - dist * RIFLE_ZERO;
+      const cp = Math.cos(pitch), dir = [Math.sin(yaw) * cp, Math.sin(pitch), Math.cos(yaw) * cp];
+      const o = [-dx, eye - drop, -dz], face = sp.h === undefined ? a.heading : sp.h;
+      const pad = (dist <= 50 ? .10 : .07) + dist * .0009 + (a.pred ? .05 : 0);
+      let got = hitAnatomy(a.sp, face, o, dir, 0, 0, pad);
+      // Feeding animals drop their heads on the player's screen; count a shot to either place.
+      if (a.state === 'graze') { const low = hitAnatomy(a.sp, face, o, dir, 1, 0, pad); if (low && (!got || (low.zone === 'head' && got.zone !== 'vital'))) got = low; }
+      const zone = got && got.t > -1 ? got.zone : null;
+      if (zone) { const c = { a, zone, dist, org: got.org, y: +got.y.toFixed(2), z: +got.z.toFixed(2) };
         if (!mine || ZONE_RANK[zone] > ZONE_RANK[mine.zone]) mine = c; }
       // remember the nearest thing we did NOT hit, and by how much, so a miss
       // can tell the player what went wrong instead of just saying "miss"
-      const off = Math.hypot(lateral, h - cy);
-      if (!near || off < near.off) near = { off, side: dyaw > 0 ? 'right' : 'left', lateral,
-                                            high: h > cy, vert: Math.abs(h - cy), dist, sp: a.sp };
+      const A = ANAT[a.sp], fx = A.s - A.L * .12, tx = dx + Math.sin(face) * fx, tz = dz + Math.cos(face) * fx, along = tx * Math.sin(yaw) + tz * Math.cos(yaw), lat = tx * Math.cos(yaw) - tz * Math.sin(yaw);
+      const up = eye - drop + along * Math.tan(pitch) - (A.c[0] + A.c[1]) / 2, off = along > 0 ? Math.hypot(lat, up) : 99;
+      if (!near || off < near.off) near = { off, side: lat < 0 ? 'right' : 'left', lateral: Math.abs(lat), high: up > 0, vert: Math.abs(up), dist, sp: a.sp };
     }
     if (mine && (!best || mine.dist < best.dist)) best = mine;
   }
@@ -1087,22 +1215,22 @@ function resolveShot(room, p, m, opts) {
     where: near.vert > near.lateral ? (near.high ? 'high' : 'low') : near.side } : null };
   if (best.a.pred && room.mode !== 'defense') {      // a roaming arena bear is worth real points
     const a = best.a, dmg = predDamage(best.zone, best.dist, m, 1);
-    if (!dmg) return { ok: true, hit: { id: a.id, zone: best.zone, dist: best.dist, killed: false, nodmg: true,
+    if (!dmg) return { ok: true, hit: { id: a.id, zone: best.zone, org: best.org, y: best.y, z: best.z, dist: best.dist, killed: false, nodmg: true,
       note: 'Past 50 m only a head or vital shot stops a ' + a.sp } };
     a.hp -= dmg;
-    if (a.hp > 0) return { ok: true, hit: { id: a.id, zone: best.zone, dist: best.dist, killed: false, hpFrac: a.hp / a.hpMax, took: +(dmg / a.hpMax).toFixed(2) } };
+    if (a.hp > 0) return { ok: true, hit: { id: a.id, zone: best.zone, org: best.org, y: best.y, z: best.z, dist: best.dist, killed: false, hpFrac: a.hp / a.hpMax, took: +(dmg / a.hpMax).toFixed(2) } };
     a.state = 'dead'; a.deadT = 0; a.speed = 0; a.lead = false; a.leadT = 0; a.by = p.id;
     const pts = Math.round(SP.bear.pts * 3 * (1 + best.dist / 100));
     p.score += pts; p.kills++;
     setTimeout(() => { if (rooms.has(room.name) && room.running) { room.animals = room.animals.filter(x => x.id !== a.id); const b = spawnPredator(room, Math.random() < .45 ? 'lion' : 'bear', 1); b.roamer = true; b.cool = 2; room.animals.push(b); } }, 5000);
-    return { ok: true, hit: { id: a.id, zone: best.zone, dist: best.dist, killed: true, pts, species: a.sp === 'lion' ? 'lion' : 'bear' } };
+    return { ok: true, hit: { id: a.id, zone: best.zone, org: best.org, y: best.y, z: best.z, dist: best.dist, killed: true, pts, species: a.sp === 'lion' ? 'lion' : 'bear' } };
   }
-  if (room.mode === 'defense') return { ok: true, hit: { a: best.a, zone: best.zone, dist: best.dist } };   // caller applies damage
+  if (room.mode === 'defense') return { ok: true, hit: { a: best.a, zone: best.zone, org: best.org, y: best.y, z: best.z, dist: best.dist } };   // caller applies damage
   const { a, zone, dist } = best, s = SP[a.sp];
   const magnum = !!m.magnum;
   const dmg = zone === 'vital' ? 10 : zone === 'head' ? (weapon === 'rifle' ? 10 : 3) : zone === 'body' ? (weapon === 'rifle' ? (magnum ? 2.2 : 1.2) : .9) : .5;
   a.hp -= dmg;
-  if (a.hp > 0) { a.state = 'flee'; a.t = rnd(6, 9); a.wounded = true; return { ok: true, hit: { id: a.id, zone, dist, killed: false } }; }
+  if (a.hp > 0) { a.state = 'flee'; a.t = rnd(6, 9); a.wounded = true; return { ok: true, hit: { id: a.id, zone, org: best.org, y: best.y, z: best.z, dist, killed: false } }; }
   a.state = 'dead'; a.deadT = 0; a.speed = 0; a.by = p.id;
   const bonus = zone === 'vital' ? 2 : zone === 'head' ? 1.4 : 1;
   const pts = Math.round(s.pts * (1 + dist / 100) * bonus * (weapon === 'bow' ? 1.6 : 1) * (a.trophy ? 2 : 1));
@@ -1113,7 +1241,7 @@ function resolveShot(room, p, m, opts) {
   // comes in straight away so the ridge never empties.
   room.animals.push(spawnAnimal(room));
   setTimeout(() => { if (rooms.has(room.name)) room.animals = room.animals.filter(x => x.id !== a.id); }, CARCASS_MS);
-  return { ok: true, hit: { id: a.id, zone, dist, killed: true, pts, species: a.sp, trophy: a.trophy } };
+  return { ok: true, hit: { id: a.id, zone, org: best.org, y: best.y, z: best.z, dist, killed: true, pts, species: a.sp, trophy: a.trophy } };
 }
 
 // ---------------------------------------------------------------- Ridge Defense
@@ -1502,19 +1630,19 @@ function defShot(room, p, m) {
     a.state = 'dead'; a.deadT = 0; a.speed = 0; a.by = p.id;
     const pts = Math.round(SP[a.sp].pts * .25); p.pts = (p.pts | 0) + pts; p.ptsEarned = (p.ptsEarned | 0) + pts; p.kills++;
     setTimeout(() => { if (rooms.has(room.name)) { room.animals = room.animals.filter(x => x.id !== a.id); room.animals.push(spawnAnimal(room)); } }, 5000);
-    return { ok: true, hit: { id: a.id, zone: base.hit.zone, dist: base.hit.dist, killed: true, pts, species: a.sp } };
+    return { ok: true, hit: { id: a.id, zone: base.hit.zone, org: base.hit.org, y: base.hit.y, z: base.hit.z, dist: base.hit.dist, killed: true, pts, species: a.sp } };
   }
   const zone = base.hit.zone;
   const dmgMul = 1 + .25 * (p.up.damage | 0);
   const dmg = predDamage(zone, base.hit.dist, m, dmgMul * (weapon === 'bow' ? .8 : 1));
-  if (!dmg) return { ok: true, hit: { id: a.id, zone, dist: base.hit.dist, killed: false, nodmg: true,
+  if (!dmg) return { ok: true, hit: { id: a.id, zone, org: base.hit.org, y: base.hit.y, z: base.hit.z, dist: base.hit.dist, killed: false, nodmg: true,
     note: 'Past 50 m only a head or vital shot stops a ' + a.sp } };
   a.hp -= dmg;
   const took = +(dmg / a.hpMax).toFixed(2);
-  if (a.hp > 0) return { ok: true, hit: { id: a.id, zone, dist: base.hit.dist, killed: false, hpFrac: a.hp / a.hpMax, took } };
+  if (a.hp > 0) return { ok: true, hit: { id: a.id, zone, org: base.hit.org, y: base.hit.y, z: base.hit.z, dist: base.hit.dist, killed: false, hpFrac: a.hp / a.hpMax, took } };
   a.state = 'dead'; a.deadT = 0; a.speed = 0; a.by = p.id;
   predKilled(room, p, a, zone, base.hit.dist);
-  return { ok: true, hit: { id: a.id, zone, dist: base.hit.dist, killed: true, species: a.sp, pts: 0, took } };
+  return { ok: true, hit: { id: a.id, zone, org: base.hit.org, y: base.hit.y, z: base.hit.z, dist: base.hit.dist, killed: true, species: a.sp, pts: 0, took } };
 }
 function defBuy(room, p, item) {
   const it = SHOP[item]; if (!it) return { ok: false, why: 'No such item' };
@@ -2131,7 +2259,7 @@ setInterval(() => {
     for (const a of room.animals) {
       if (a.state === 'dead') { a.hist = null; continue; }
       const h = a.hist || (a.hist = []);
-      h.push({ t: nowMs, x: a.x, z: a.z });
+      h.push({ t: nowMs, x: a.x, z: a.z, h: a.heading });
       while (h.length && nowMs - h[0].t > 1100) h.shift();
     }
     const withAnimals = room.animTick % 3 !== 0;
